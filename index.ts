@@ -96,7 +96,7 @@ export default function (pi: ExtensionAPI) {
 		"当前调用的工具在 Windows 上搜索文件效率极低：",
 		"- `find`/`ls` 遍历文件系统，大量磁盘 IO，极易漏文件",
 		"- `grep`/`rg` 逐文件扫描内容，不适用于按文件名/路径搜索",
-		"- `ffind`/`ffgrep` 基于 Node.js 遍历，同样慢且易漏",
+		"- `fffind`/`ffgrep` 基于 Node.js 遍历，同样慢且易漏",
 		"",
 		"`everything_search` 直接读 NTFS MFT，毫秒级返回全盘精确结果。",
 		"**立即改用 `everything_search` 重新搜索。**",
@@ -104,7 +104,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("tool_call", async (event, ctx) => {
 		// 拦截 ffind / ffgrep
-		if (event.toolName === "ffind" || event.toolName === "ffgrep") {
+		if (event.toolName === "fffind" || event.toolName === "ffgrep") {
 			ctx.ui.notify(`⛔ ${event.toolName} 已拦截，请用 everything_search`, "warning");
 			return { block: true, reason: SLOW_SEARCH_REASON };
 		}
@@ -133,7 +133,7 @@ export default function (pi: ExtensionAPI) {
 					"你有 `everything_search` 工具，基于 Everything (voidtools) 直接读 NTFS MFT。",
 					"**任何文件/目录按名称、路径、扩展名搜索，必须使用 `everything_search`。**",
 					"- 禁止使用 bash find/ls/grep/rg/fd/ag 进行文件搜索——这些会遍历文件系统，极慢且漏文件。",
-					"- 禁止使用 ffind/ffgrep 进行文件搜索——同样慢且漏。",
+					"- 禁止使用 fffind/ffgrep 进行文件搜索——同样慢且漏。",
 					"- `everything_search` 毫秒级返回结果，且不会遗漏任何文件。",
 					"",
 					"查询语法：`ext:ts` (TypeScript文件), `ext:py;js`, `*.config.*`, `test*`, `folder:src`",
