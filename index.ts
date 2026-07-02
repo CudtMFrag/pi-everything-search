@@ -241,12 +241,16 @@ Examples:
 			try {
 				const raw = await runEs(args, signal);
 
-				const results: SearchResult[] = raw.map((r) => ({
-					name: r.name ?? r.path.split("\\").pop() ?? r.path,
-					path: r.path,
-					size_bytes: r.size ?? 0,
-					date_modified: normalizeDate(r.date_modified),
-				}));
+				const results: SearchResult[] = raw.map((r) => {
+					const fname = r.name ?? r.path.split("\\").pop() ?? r.path;
+					const fpath = r.name ? `${r.path}\\${r.name}` : r.path;
+					return {
+						name: fname,
+						path: fpath,
+						size_bytes: r.size ?? 0,
+						date_modified: normalizeDate(r.date_modified),
+					};
+				});
 
 				const text = formatResults(results, results.length);
 				const hasMore = results.length >= (params.max_results ?? 100);
