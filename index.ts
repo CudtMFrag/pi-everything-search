@@ -25,7 +25,7 @@ interface EsJsonResult {
 	name?: string;
 	path: string;
 	size?: number;
-	date_modified?: number; // FILETIME (100-ns intervals since 1601-01-01)
+	date_modified?: number | string; // FILETIME number or ISO string with -date-format 1
 }
 
 interface SearchResult {
@@ -38,8 +38,10 @@ interface SearchResult {
 // FILETIME epoch: 1601-01-01 to 1970-01-01 offset in 100-ns ticks
 const FILETIME_EPOCH_OFFSET = 116444736000000000n;
 
-function filetimeToISO(filetime: number): string {
-	const ms = Number((BigInt(filetime) - FILETIME_EPOCH_OFFSET) / 10000n);
+function normalizeDate(raw: number | string | undefined): string {
+	if (raw === undefined) return "unknown";
+	if (typeof raw === "string") return raw; // already ISO from -date-format 1
+	const ms = Number((BigInt(raw) - FILETIME_EPOCH_OFFSET) / 10000n);
 	return new Date(ms).toISOString();
 }
 
@@ -243,7 +245,7 @@ Examples:
 					name: r.name ?? r.path.split("\\").pop() ?? r.path,
 					path: r.path,
 					size_bytes: r.size ?? 0,
-					date_modified: r.date_modified ? filetimeToISO(r.date_modified) : "unknown",
+					date_modified: normalizeDate(r.date_modified),
 				}));
 
 				const text = formatResults(results, results.length);
