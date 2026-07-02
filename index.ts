@@ -1,16 +1,16 @@
 /**
- * Everything Search — 超快文件搜索 pi 扩展
+ * Everything Search — ultra-fast file search pi extension
  *
- * 注册 `everything_search` 工具，通过 voidtools Everything 的 es.exe CLI
- * 进行毫秒级全盘文件搜索，替代模型默认的 find/ls/grep 组合拳。
+ * Registers `everything_search` tool wrapping voidtools Everything's es.exe CLI.
+ * Adds soft hints when agent uses slower fffind/ffgrep/bash find/ls/grep.
  *
- * 优势：
- * - 直接读 NTFS MFT，毫秒级返回全盘结果
- * - 不会漏文件（find+限制条件组合经常漏）
- * - 支持 Everything 搜索语法（wildcards、ext:、regex 等）
+ * Advantages:
+ * - Reads NTFS MFT directly, millisecond results across all drives
+ * - Never misses files (unlike find+restrictions combos)
+ * - Supports full Everything search syntax (wildcards, ext:, regex, etc.)
  *
- * 安装：
- *   需要 Everything 1.5+ 和 es.exe 1.1+ 在 PATH 中。
+ * Prerequisites:
+ *   Everything 1.5+ and es.exe 1.1+ in PATH.
  *   Windows: scoop install everything-cli
  */
 
@@ -25,7 +25,7 @@ interface EsJsonResult {
 	name?: string;
 	path: string;
 	size?: number;
-	date_modified?: number | string; // FILETIME number or ISO string with -date-format 1
+	date_modified?: number | string;
 }
 
 interface SearchResult {
@@ -35,12 +35,11 @@ interface SearchResult {
 	date_modified: string;
 }
 
-// FILETIME epoch: 1601-01-01 to 1970-01-01 offset in 100-ns ticks
 const FILETIME_EPOCH_OFFSET = 116444736000000000n;
 
 function normalizeDate(raw: number | string | undefined): string {
 	if (raw === undefined) return "unknown";
-	if (typeof raw === "string") return raw; // already ISO from -date-format 1
+	if (typeof raw === "string") return raw;
 	const ms = Number((BigInt(raw) - FILETIME_EPOCH_OFFSET) / 10000n);
 	return new Date(ms).toISOString();
 }
@@ -57,7 +56,7 @@ function formatResults(results: SearchResult[], total: number): string {
 
 	const header = `Found ${total} results (showing top ${results.length}):\n\n`;
 	const lines = results.map((r, i) => {
-		const size = r.size_bytes > 0 ? formatBytes(r.size_bytes) : "—";
+		const size = r.size_bytes > 0 ? formatBytes(r.size_bytes) : "\u2014";
 		const date = r.date_modified.slice(0, 19).replace("T", " ");
 		return `${i + 1}. \`${r.path}\`  (${size}, ${date})`;
 	});
@@ -69,7 +68,7 @@ async function runEs(args: string[], signal?: AbortSignal): Promise<EsJsonResult
 	const { stdout } = await execFileAsync("es.exe", args, {
 		timeout: 30000,
 		signal,
-		maxBuffer: 10 * 1024 * 1024, // 10 MB
+		maxBuffer: 10 * 1024 * 1024,
 	});
 
 	const trimmed = stdout.trim();
@@ -87,45 +86,52 @@ function isSlowFileSearch(command: string): boolean {
 }
 
 export default function (pi: ExtensionAPI) {
-	// ── 软提示：提醒 agent 有 everything_search ────────────
-	// 不硬拦截，仅 notify 提醒 + system prompt 说明各工具 tradeoff
+	// ── Soft hints: suggest everything_search without blocking ──
 
 	pi.on("tool_call", async (event, ctx) => {
 		if (event.toolName === "fffind" || event.toolName === "ffgrep") {
-			ctx.ui.notify(`💡 按文件名/路径搜索？试试 everything_search（毫秒级全盘结果）`, "info");
+			ctx.ui.notify(
+				"\u{1F4A1} Searching by filename? Try everything_search (ms-level, all drives)",
+				"info",
+			);
 		}
 
 		if (isToolCallEventType("bash", event)) {
 			const cmd = event.input.command?.trim() ?? "";
 			if (isSlowFileSearch(cmd)) {
-				ctx.ui.notify(`💡 everything_search 按文件名搜更快更准，毫秒级全盘结果`, "info");
+				ctx.ui.notify(
+					"\u{1F4A1} everything_search is faster for filename search (NTFS MFT, ms-level)",
+					"info",
+				);
 			}
 		}
 
-		return undefined; // 永不拦截，只提醒
+		return undefined;
 	});
 
-	// ── 系统提示注入（各工具 tradeoff）──────────────────────
+	// ── System prompt: tradeoff guide ──
+
 	pi.on("before_agent_start", async (event) => {
 		return {
 			systemPrompt:
 				event.systemPrompt +
 				"\n\n" +
 				[
-					"## 🔍 Windows 文件搜索（工具选择指南）",
+					"## \u{1F50D} Windows File Search (Tool Selection Guide)",
 					"",
-					"- `everything_search` — 按**文件名/路径/扩展名**搜索首选。读 NTFS MFT，毫秒级全盘结果，不遗漏。",
-					"- `fffind` — 项目内模糊概念搜索，带 frecency 排序。",
-					"- `ffgrep` — 项目内内容搜索（grep）。",
-					"- bash `rg`/`grep` — 需要复杂正则、多行上下文、或跨平台兼容时使用。",
+					"- `everything_search` \u2014 prefer for **filename/path/extension** search. Reads NTFS MFT, millisecond, all drives.",
+					"- `fffind` \u2014 fuzzy concept search in project, frecency-ranked.",
+					"- `ffgrep` \u2014 project content search (grep).",
+					"- bash `rg`/`grep` \u2014 when you need complex regex, multi-line context, or cross-platform.",
 					"",
-					"按文件名/扩展名/路径找文件 → 优先 `everything_search`。",
-					"查询语法：`ext:ts`, `ext:py;js`, `*.config.*`, `test*`, `folder:src`",
+					"By filename/extension/path \u2192 prefer `everything_search`.",
+					"Query syntax: `ext:ts`, `ext:py;js`, `*.config.*`, `test*`, `folder:src`",
 				].join("\n"),
 		};
 	});
 
-	// ── 注册 everything_search 工具 ────────────────────────
+	// ── Register everything_search tool ──
+
 	pi.registerTool({
 		name: "everything_search",
 		label: "Everything Search",
@@ -244,7 +250,7 @@ Examples:
 						{
 							type: "text" as const,
 							text: hasMore
-								? `${text}\n\n⚠️ Results truncated at ${
+								? `${text}\n\n\u26a0\ufe0f Results truncated at ${
 										params.max_results ?? 100
 									}. Refine query or increase max_results for more.`
 								: text,
@@ -264,7 +270,6 @@ Examples:
 			} catch (err: unknown) {
 				const errMsg = err instanceof Error ? err.message : String(err);
 
-				// Check for common errors
 				if (errMsg.includes("IPC not found") || errMsg.includes("Error 8")) {
 					return {
 						content: [
