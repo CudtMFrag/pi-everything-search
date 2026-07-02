@@ -16,7 +16,7 @@
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 const execFileAsync = promisify(execFile);
@@ -76,7 +76,70 @@ async function runEs(args: string[], signal?: AbortSignal): Promise<EsJsonResult
 	return JSON.parse(trimmed) as EsJsonResult[];
 }
 
+/** Patterns that indicate a slow file-search command in bash */
+const SLOW_SEARCH_RE =
+	/(?:^|[|;&])\s*(?:find|grep(?:\s+.*)?\s+-[a-zA-Z]*[rR]|rg|ag|fd|ls\s+.*[-*?]|dir\s+.*\/s)\b/;
+
+function isSlowFileSearch(command: string): boolean {
+	return SLOW_SEARCH_RE.test(command);
+}
+
 export default function (pi: ExtensionAPI) {
+	// ── 拦截低效文件搜索工具 ──────────────────────────────
+	// 检测到 find/ls/grep/rg/ffind/ffgrep 等调用时，硬拦截并引导 agent 使用 everything_search
+
+	const SLOW_SEARCH_REASON = [
+		"## ⚠️ 请使用 `everything_search` 代替当前工具",
+		"",
+		"当前调用的工具在 Windows 上搜索文件效率极低：",
+		"- `find`/`ls` 遍历文件系统，大量磁盘 IO，极易漏文件",
+		"- `grep`/`rg` 逐文件扫描内容，不适用于按文件名/路径搜索",
+		"- `ffind`/`ffgrep` 基于 Node.js 遍历，同样慢且易漏",
+		"",
+		"`everything_search` 直接读 NTFS MFT，毫秒级返回全盘精确结果。",
+		"**立即改用 `everything_search` 重新搜索。**",
+	].join("\n");
+
+	pi.on("tool_call", async (event, ctx) => {
+		// 拦截 ffind / ffgrep
+		if (event.toolName === "ffind" || event.toolName === "ffgrep") {
+			ctx.ui.notify(`⛔ ${event.toolName} 已拦截，请用 everything_search`, "warning");
+			return { block: true, reason: SLOW_SEARCH_REASON };
+		}
+
+		// 拦截 bash 中的 find/ls/grep/rg/ag/fd/dir 搜索命令
+		if (isToolCallEventType("bash", event)) {
+			const cmd = event.input.command?.trim() ?? "";
+			if (isSlowFileSearch(cmd)) {
+				ctx.ui.notify(`⛔ bash 文件搜索已拦截: ${cmd.slice(0, 60)}...`, "warning");
+				return { block: true, reason: SLOW_SEARCH_REASON };
+			}
+		}
+
+		return undefined; // 放行其他工具
+	});
+
+	// ── 系统提示注入（提醒 agent 有 everything_search 可用）──
+	pi.on("before_agent_start", async (event) => {
+		return {
+			systemPrompt:
+				event.systemPrompt +
+				"\n\n" +
+				[
+					"## 🔍 Windows 文件搜索（重要）",
+					"",
+					"你有 `everything_search` 工具，基于 Everything (voidtools) 直接读 NTFS MFT。",
+					"**任何文件/目录按名称、路径、扩展名搜索，必须使用 `everything_search`。**",
+					"- 禁止使用 bash find/ls/grep/rg/fd/ag 进行文件搜索——这些会遍历文件系统，极慢且漏文件。",
+					"- 禁止使用 ffind/ffgrep 进行文件搜索——同样慢且漏。",
+					"- `everything_search` 毫秒级返回结果，且不会遗漏任何文件。",
+					"",
+					"查询语法：`ext:ts` (TypeScript文件), `ext:py;js`, `*.config.*`, `test*`, `folder:src`",
+				].join("\n"),
+		};
+	});
+
+	// ── 注册 everything_search 工具 ────────────────────────
 	pi.registerTool({
 		name: "everything_search",
 		label: "Everything Search",
