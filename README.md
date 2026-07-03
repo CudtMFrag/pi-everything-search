@@ -6,12 +6,29 @@ Reads NTFS MFT directly, returns results in **milliseconds** across all drives. 
 
 ## Prerequisites
 
-- **[Everything 1.5 alpha](https://www.voidtools.com/forum/viewtopic.php?t=9787)** running in the background
+- **Everything 1.4, 1.5 beta/release, or legacy 1.5 alpha** running in the background
 - **[es.exe](https://www.voidtools.com/support/everything/command_line_interface/)** in PATH
 
 ```powershell
-scoop install everything-alpha everything-cli
+scoop install everything-beta everything-cli
 ```
+
+The extension auto-detects:
+
+| Everything version | Instance mode |
+| ------------------ | ------------- |
+| 1.4 | default instance |
+| 1.5 beta/release | default instance |
+| 1.5 alpha | legacy `1.5a` named instance |
+
+Use the `instance` parameter only for overrides:
+
+| Value | Behavior |
+| ----- | -------- |
+| unset / `auto` | auto-detect |
+| `default` | force no `-instance` |
+| `1.5a` | force legacy alpha instance |
+| any other string | custom Everything instance name |
 
 ## Install
 
@@ -28,6 +45,8 @@ pi install npm:pi-everything-search
 | System prompt | Tradeoff guide for file search tool selection |
 
 Agent is gently nudged toward `everything_search` for filename/extension/path searches, but never blocked from using other tools.
+
+Search results include detected Everything version and instance metadata in tool `details`.
 
 ## Everything search syntax
 

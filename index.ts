@@ -4,14 +4,10 @@
  * Registers `everything_search` tool wrapping voidtools Everything's es.exe CLI.
  * Adds soft hints when agent uses slower fffind/ffgrep/bash find/ls/grep.
  *
- * Advantages:
- * - Reads NTFS MFT directly, millisecond results across all drives
- * - Never misses files (unlike find+restrictions combos)
- * - Supports full Everything search syntax (wildcards, ext:, regex, etc.)
- *
- * Prerequisites:
- *   Everything 1.5+ and es.exe 1.1+ in PATH.
- *   Windows: scoop install everything-cli
+ * Compatibility:
+ * - Everything 1.4: default instance
+ * - Everything 1.5 alpha: named instance `1.5a`
+ * - Everything 1.5 beta/release: default instance
  */
 
 import { execFile } from "node:child_process";
@@ -35,7 +31,26 @@ interface SearchResult {
 	date_modified: string;
 }
 
+interface EverythingConnection {
+	instanceName?: string;
+	version: string;
+	mode: "default" | "1.5a" | "custom";
+}
+
+interface EverythingDetails {
+	instance: string;
+	mode: EverythingConnection["mode"];
+	version: string;
+}
+
 const FILETIME_EPOCH_OFFSET = 116444736000000000n;
+const DEFAULT_INSTANCE_NAME = "default";
+const AUTO_INSTANCE_NAME = "auto";
+const LEGACY_ALPHA_INSTANCE_NAME = "1.5a";
+const ES_TIMEOUT_MS = 30000;
+const ES_DETECT_TIMEOUT_MS = 3000;
+
+let cachedAutoConnection: EverythingConnection | undefined;
 
 function normalizeDate(raw: number | string | undefined): string {
 	if (raw === undefined) return "unknown";
@@ -56,7 +71,7 @@ function formatResults(results: SearchResult[], total: number): string {
 
 	const header = `Found ${total} results (showing top ${results.length}):\n\n`;
 	const lines = results.map((r, i) => {
-		const size = r.size_bytes > 0 ? formatBytes(r.size_bytes) : "\u2014";
+		const size = r.size_bytes > 0 ? formatBytes(r.size_bytes) : "—";
 		const date = r.date_modified.slice(0, 19).replace("T", " ");
 		return `${i + 1}. \`${r.path}\`  (${size}, ${date})`;
 	});
@@ -64,9 +79,54 @@ function formatResults(results: SearchResult[], total: number): string {
 	return header + lines.join("\n");
 }
 
-async function runEs(args: string[], signal?: AbortSignal): Promise<EsJsonResult[]> {
+function getErrorMessage(err: unknown): string {
+	return err instanceof Error ? err.message : String(err);
+}
+
+function isIpcNotFound(errMsg: string): boolean {
+	return (
+		errMsg.includes("IPC not found") ||
+		errMsg.includes("Everything IPC not found") ||
+		errMsg.includes("Error 8")
+	);
+}
+
+function isCommandMissing(errMsg: string): boolean {
+	return (
+		errMsg.includes("ENOENT") || errMsg.includes("not recognized") || errMsg.includes("not found")
+	);
+}
+
+function instanceArgs(connection: EverythingConnection): string[] {
+	return connection.instanceName ? ["-instance", connection.instanceName] : [];
+}
+
+function connectionDetails(connection: EverythingConnection | undefined): EverythingDetails | null {
+	if (!connection) return null;
+	return {
+		instance: connection.instanceName ?? DEFAULT_INSTANCE_NAME,
+		mode: connection.mode,
+		version: connection.version,
+	};
+}
+
+async function runEsText(
+	args: string[],
+	signal?: AbortSignal,
+	timeoutMs = ES_TIMEOUT_MS,
+): Promise<string> {
 	const { stdout } = await execFileAsync("es.exe", args, {
-		timeout: 30000,
+		timeout: timeoutMs,
+		signal,
+		maxBuffer: 1024 * 1024,
+	});
+
+	return stdout.trim();
+}
+
+async function runEsJson(args: string[], signal?: AbortSignal): Promise<EsJsonResult[]> {
+	const { stdout } = await execFileAsync("es.exe", args, {
+		timeout: ES_TIMEOUT_MS,
 		signal,
 		maxBuffer: 10 * 1024 * 1024,
 	});
@@ -77,7 +137,65 @@ async function runEs(args: string[], signal?: AbortSignal): Promise<EsJsonResult
 	return JSON.parse(trimmed) as EsJsonResult[];
 }
 
-/** Patterns that indicate a slow file-search command in bash */
+async function probeConnection(
+	connection: EverythingConnection,
+	signal?: AbortSignal,
+): Promise<EverythingConnection> {
+	const version = await runEsText(
+		[...instanceArgs(connection), "-get-everything-version"],
+		signal,
+		ES_DETECT_TIMEOUT_MS,
+	);
+
+	return { ...connection, version };
+}
+
+async function detectEverythingConnection(signal?: AbortSignal): Promise<EverythingConnection> {
+	if (cachedAutoConnection) return cachedAutoConnection;
+
+	try {
+		cachedAutoConnection = await probeConnection({ mode: "default", version: "unknown" }, signal);
+		return cachedAutoConnection;
+	} catch (defaultErr: unknown) {
+		const defaultMsg = getErrorMessage(defaultErr);
+		if (!isIpcNotFound(defaultMsg)) throw defaultErr;
+	}
+
+	try {
+		cachedAutoConnection = await probeConnection(
+			{ instanceName: LEGACY_ALPHA_INSTANCE_NAME, mode: "1.5a", version: "unknown" },
+			signal,
+		);
+		return cachedAutoConnection;
+	} catch (alphaErr: unknown) {
+		const alphaMsg = getErrorMessage(alphaErr);
+		if (isIpcNotFound(alphaMsg)) {
+			throw new Error(
+				"Everything IPC not found. Start Everything first. Tried default instance and legacy 1.5a instance.",
+			);
+		}
+		throw alphaErr;
+	}
+}
+
+async function resolveConnection(
+	instance: unknown,
+	signal?: AbortSignal,
+): Promise<EverythingConnection> {
+	const requested = typeof instance === "string" ? instance.trim() : "";
+
+	if (!requested || requested === AUTO_INSTANCE_NAME) {
+		return detectEverythingConnection(signal);
+	}
+
+	if (requested === DEFAULT_INSTANCE_NAME) {
+		return probeConnection({ mode: "default", version: "unknown" }, signal);
+	}
+
+	const mode = requested === LEGACY_ALPHA_INSTANCE_NAME ? "1.5a" : "custom";
+	return probeConnection({ instanceName: requested, mode, version: "unknown" }, signal);
+}
+
 const SLOW_SEARCH_RE =
 	/(?:^|[|;&])\s*(?:find|grep(?:\s+.*)?\s+-[a-zA-Z]*[rR]|rg|ag|fd|ls\s+.*[-*?]|dir\s+.*\/s)\b/;
 
@@ -86,12 +204,10 @@ function isSlowFileSearch(command: string): boolean {
 }
 
 export default function (pi: ExtensionAPI) {
-	// ── Soft hints: suggest everything_search without blocking ──
-
 	pi.on("tool_call", async (event, ctx) => {
 		if (event.toolName === "fffind" || event.toolName === "ffgrep") {
 			ctx.ui.notify(
-				"\u{1F4A1} Searching by filename? Try everything_search (ms-level, all drives)",
+				"💡 Searching by filename? Try everything_search (ms-level, all drives)",
 				"info",
 			);
 		}
@@ -100,7 +216,7 @@ export default function (pi: ExtensionAPI) {
 			const cmd = event.input.command?.trim() ?? "";
 			if (isSlowFileSearch(cmd)) {
 				ctx.ui.notify(
-					"\u{1F4A1} everything_search is faster for filename search (NTFS MFT, ms-level)",
+					"💡 everything_search is faster for filename search (NTFS MFT, ms-level)",
 					"info",
 				);
 			}
@@ -109,34 +225,31 @@ export default function (pi: ExtensionAPI) {
 		return undefined;
 	});
 
-	// ── System prompt: tradeoff guide ──
-
 	pi.on("before_agent_start", async (event) => {
 		return {
 			systemPrompt:
 				event.systemPrompt +
 				"\n\n" +
 				[
-					"## \u{1F50D} Windows File Search (Tool Selection Guide)",
+					"## 🔍 Windows File Search (Tool Selection Guide)",
 					"",
-					"- `everything_search` \u2014 prefer for **filename/path/extension** search. Reads NTFS MFT, millisecond, all drives.",
-					"- `fffind` \u2014 fuzzy concept search in project, frecency-ranked.",
-					"- `ffgrep` \u2014 project content search (grep).",
-					"- bash `rg`/`grep` \u2014 when you need complex regex, multi-line context, or cross-platform.",
+					"- `everything_search` — prefer for **filename/path/extension** search. Reads NTFS MFT, millisecond, all drives.",
+					"- `fffind` — fuzzy concept search in project, frecency-ranked.",
+					"- `ffgrep` — project content search (grep).",
+					"- bash `rg`/`grep` — when you need complex regex, multi-line context, or cross-platform.",
 					"",
-					"By filename/extension/path \u2192 prefer `everything_search`.",
+					"By filename/extension/path → prefer `everything_search`.",
 					"Query syntax: `ext:ts`, `ext:py;js`, `*.config.*`, `test*`, `folder:src`",
 				].join("\n"),
 		};
 	});
-
-	// ── Register everything_search tool ──
 
 	pi.registerTool({
 		name: "everything_search",
 		label: "Everything Search",
 		description: `Ultra-fast file/folder search using Everything (voidtools) via es.exe CLI.
 Reads NTFS MFT directly — returns results in milliseconds across ALL drives.
+Auto-detects Everything 1.4/default, Everything 1.5 beta/release/default, and legacy Everything 1.5 alpha instance (1.5a).
 **Use this instead of find/ls/grep when searching for files by name, path, or extension.**
 Supports Everything search syntax: wildcards (*, ?), ext: filter (ext:py;js), regex with -regex flag, etc.
 
@@ -165,8 +278,8 @@ Examples:
 			),
 			instance: Type.Optional(
 				Type.String({
-					description: "Everything instance name (default: 1.5a for Everything 1.5 alpha)",
-					default: "1.5a",
+					description:
+						'Everything instance override. Leave unset or use "auto" to auto-detect. Use "default" to force no -instance. Use "1.5a" for legacy Everything 1.5 alpha.',
 				}),
 			),
 			match_case: Type.Optional(
@@ -195,42 +308,33 @@ Examples:
 			),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
-			const args: string[] = [
-				"-json",
-				"-name",
-				"-path-column",
-				"-size",
-				"-date-modified",
-				"-date-format",
-				"1",
-				"-sort",
-				params.sort_by ?? "date-modified",
-				"-sort-descending",
-				"-n",
-				String(params.max_results ?? 100),
-				"-instance",
-				params.instance ?? "1.5a",
-			];
-
-			if (params.path_filter) {
-				args.push("-path", params.path_filter);
-			}
-
-			if (params.files_only) {
-				args.push("/a-d");
-			}
-
-			if (params.regex) {
-				args.push("-regex", params.query);
-			} else if (params.match_case) {
-				args.push("-case", params.query);
-			} else {
-				args.push(params.query);
-			}
+			let connection: EverythingConnection | undefined;
 
 			try {
-				const raw = await runEs(args, signal);
+				connection = await resolveConnection(params.instance, signal);
+				const args: string[] = [
+					"-json",
+					"-name",
+					"-path-column",
+					"-size",
+					"-date-modified",
+					"-date-format",
+					"1",
+					"-sort",
+					params.sort_by ?? "date-modified",
+					"-sort-descending",
+					"-n",
+					String(params.max_results ?? 100),
+					...instanceArgs(connection),
+				];
 
+				if (params.path_filter) args.push("-path", params.path_filter);
+				if (params.files_only) args.push("/a-d");
+				if (params.regex) args.push("-regex", params.query);
+				else if (params.match_case) args.push("-case", params.query);
+				else args.push(params.query);
+
+				const raw = await runEsJson(args, signal);
 				const results: SearchResult[] = raw.map((r) => {
 					const fname = r.name ?? r.path.split("\\").pop() ?? r.path;
 					const fpath = r.name ? `${r.path}\\${r.name}` : r.path;
@@ -250,7 +354,7 @@ Examples:
 						{
 							type: "text" as const,
 							text: hasMore
-								? `${text}\n\n\u26a0\ufe0f Results truncated at ${
+								? `${text}\n\n⚠️ Results truncated at ${
 										params.max_results ?? 100
 									}. Refine query or increase max_results for more.`
 								: text,
@@ -265,23 +369,40 @@ Examples:
 							size_bytes: r.size_bytes,
 							date_modified: r.date_modified,
 						})),
+						everything: connectionDetails(connection),
 					},
 				};
 			} catch (err: unknown) {
-				const errMsg = err instanceof Error ? err.message : String(err);
-
-				if (errMsg.includes("IPC not found") || errMsg.includes("Error 8")) {
+				const errMsg = getErrorMessage(err);
+				const everything = connectionDetails(connection);
+				if (isCommandMissing(errMsg)) {
 					return {
 						content: [
 							{
 								type: "text" as const,
-								text: "❌ Everything is not running. Start Everything first (it runs in the system tray).",
+								text: "❌ es.exe not found. Install Everything CLI and ensure es.exe is in PATH.",
 							},
 						],
-						details: { count: 0, truncated: false, files: [], error: "everything_not_running" },
+						details: { count: 0, truncated: false, files: [], everything, error: "es_not_found" },
 					};
 				}
-
+				if (isIpcNotFound(errMsg)) {
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: "❌ Everything IPC not found. Start Everything first. Auto-detect tries default and legacy 1.5a instances.",
+							},
+						],
+						details: {
+							count: 0,
+							truncated: false,
+							files: [],
+							everything,
+							error: "everything_not_running",
+						},
+					};
+				}
 				if (
 					errMsg.includes("ETIMEDOUT") ||
 					errMsg.includes("killed") ||
@@ -294,10 +415,9 @@ Examples:
 								text: "❌ Everything search timed out (30s). Try a more specific query.",
 							},
 						],
-						details: { count: 0, truncated: false, files: [], error: "timeout" },
+						details: { count: 0, truncated: false, files: [], everything, error: "timeout" },
 					};
 				}
-
 				return {
 					content: [
 						{
@@ -305,7 +425,7 @@ Examples:
 							text: `❌ Everything search failed: ${errMsg}`,
 						},
 					],
-					details: { count: 0, truncated: false, files: [], error: errMsg },
+					details: { count: 0, truncated: false, files: [], everything, error: errMsg },
 				};
 			}
 		},
