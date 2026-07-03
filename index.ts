@@ -93,7 +93,10 @@ function isIpcNotFound(errMsg: string): boolean {
 
 function isCommandMissing(errMsg: string): boolean {
 	return (
-		errMsg.includes("ENOENT") || errMsg.includes("not recognized") || errMsg.includes("not found")
+		errMsg.includes("ENOENT") ||
+		errMsg.includes("spawn es.exe ENOENT") ||
+		errMsg.includes("'es.exe' is not recognized") ||
+		errMsg.includes('"es.exe" is not recognized')
 	);
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "pi-everything-search",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Pi extension: ultra-fast file search via Everything (voidtools) — replaces slow find/ls/grep",
   "license": "MIT",
   "type": "module",
