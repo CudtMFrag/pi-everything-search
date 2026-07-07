@@ -10,7 +10,9 @@
  * - Everything 1.5 beta/release: default instance
  */
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { type ExtensionAPI, isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -43,14 +45,99 @@ interface EverythingDetails {
 	version: string;
 }
 
+type WaitForIndexMode = "none" | "query-ready" | "strict";
+
+interface ReadinessOptions {
+	autoStart: boolean;
+	everythingPath?: string;
+	startupTimeoutMs: number;
+	indexReadyTimeoutMs: number;
+	probeIntervalMs: number;
+	waitForIndex: WaitForIndexMode;
+}
+
+interface ReadinessResult {
+	connection: EverythingConnection;
+	warnings: string[];
+}
+
+interface ReadinessParams {
+	auto_start?: unknown;
+	everything_path?: unknown;
+	startup_timeout_ms?: unknown;
+	index_ready_timeout_ms?: unknown;
+	probe_interval_ms?: unknown;
+	wait_for_index?: unknown;
+}
+
 const FILETIME_EPOCH_OFFSET = 116444736000000000n;
 const DEFAULT_INSTANCE_NAME = "default";
 const AUTO_INSTANCE_NAME = "auto";
 const LEGACY_ALPHA_INSTANCE_NAME = "1.5a";
 const ES_TIMEOUT_MS = 30000;
 const ES_DETECT_TIMEOUT_MS = 3000;
+const DEFAULT_STARTUP_TIMEOUT_MS = 15000;
+const DEFAULT_INDEX_READY_TIMEOUT_MS = 30000;
+const DEFAULT_PROBE_INTERVAL_MS = 500;
 
 let cachedAutoConnection: EverythingConnection | undefined;
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(signal.reason ?? new Error("Aborted"));
+			return;
+		}
+
+		const timeout = setTimeout(resolve, ms);
+		const onAbort = () => {
+			clearTimeout(timeout);
+			reject(signal?.reason ?? new Error("Aborted"));
+		};
+
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+function numberParam(value: unknown, fallback: number, min: number, max: number): number {
+	const parsed = typeof value === "number" && Number.isFinite(value) ? value : fallback;
+	return Math.max(min, Math.min(max, parsed));
+}
+
+function boolParam(value: unknown, fallback: boolean): boolean {
+	return typeof value === "boolean" ? value : fallback;
+}
+
+function waitForIndexParam(value: unknown): WaitForIndexMode {
+	return value === "none" || value === "strict" || value === "query-ready" ? value : "query-ready";
+}
+
+function readinessOptions(params: ReadinessParams): ReadinessOptions {
+	const everythingPath =
+		typeof params.everything_path === "string" ? params.everything_path.trim() : "";
+	return {
+		autoStart: boolParam(params.auto_start, true),
+		everythingPath: everythingPath || undefined,
+		startupTimeoutMs: numberParam(
+			params.startup_timeout_ms,
+			DEFAULT_STARTUP_TIMEOUT_MS,
+			1000,
+			120000,
+		),
+		indexReadyTimeoutMs: numberParam(
+			params.index_ready_timeout_ms,
+			DEFAULT_INDEX_READY_TIMEOUT_MS,
+			0,
+			180000,
+		),
+		probeIntervalMs: numberParam(params.probe_interval_ms, DEFAULT_PROBE_INTERVAL_MS, 100, 5000),
+		waitForIndex: waitForIndexParam(params.wait_for_index),
+	};
+}
+
+function env(name: string): string | undefined {
+	return process.env[name];
+}
 
 function normalizeDate(raw: number | string | undefined): string {
 	if (raw === undefined) return "unknown";
@@ -100,6 +187,10 @@ function isCommandMissing(errMsg: string): boolean {
 	);
 }
 
+function isPermissionMismatch(errMsg: string): boolean {
+	return errMsg.includes("Access is denied") || errMsg.includes("permission denied");
+}
+
 function instanceArgs(connection: EverythingConnection): string[] {
 	return connection.instanceName ? ["-instance", connection.instanceName] : [];
 }
@@ -138,6 +229,62 @@ async function runEsJson(args: string[], signal?: AbortSignal): Promise<EsJsonRe
 	if (!trimmed) return [];
 
 	return JSON.parse(trimmed) as EsJsonResult[];
+}
+
+async function findExecutableOnPath(executable: string): Promise<string | undefined> {
+	try {
+		const { stdout } = await execFileAsync("where", [executable], {
+			timeout: 3000,
+			windowsHide: true,
+			maxBuffer: 64 * 1024,
+		});
+		return stdout
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.find(Boolean);
+	} catch {
+		return undefined;
+	}
+}
+
+async function findEverythingExecutable(configuredPath?: string): Promise<string> {
+	if (configuredPath) {
+		if (existsSync(configuredPath)) return configuredPath;
+		throw new Error(`Everything.exe not found at configured path: ${configuredPath}`);
+	}
+
+	const fromPath = await findExecutableOnPath("Everything.exe");
+	if (fromPath) return fromPath;
+
+	const candidates = [
+		join(env("ProgramFiles") ?? "C:\\Program Files", "Everything", "Everything.exe"),
+		join(env("ProgramFiles(x86)") ?? "C:\\Program Files (x86)", "Everything", "Everything.exe"),
+		join(env("LOCALAPPDATA") ?? "", "Everything", "Everything.exe"),
+		join(env("USERPROFILE") ?? "", "scoop", "apps", "everything", "current", "Everything.exe"),
+		join(env("USERPROFILE") ?? "", "scoop", "apps", "everything-beta", "current", "Everything.exe"),
+	];
+
+	const found = candidates.find((candidate) => candidate && existsSync(candidate));
+	if (found) return found;
+
+	throw new Error(
+		"Everything.exe not found. Install Everything or pass everything_path to everything_search.",
+	);
+}
+
+async function startEverythingSilently(options: ReadinessOptions): Promise<string> {
+	if (process.platform !== "win32") {
+		throw new Error("Everything auto-start is only supported on Windows.");
+	}
+
+	const everythingExe = await findEverythingExecutable(options.everythingPath);
+	const child = spawn(everythingExe, ["-startup"], {
+		detached: true,
+		stdio: "ignore",
+		windowsHide: true,
+	});
+	child.unref();
+	return everythingExe;
 }
 
 async function probeConnection(
@@ -197,6 +344,80 @@ async function resolveConnection(
 
 	const mode = requested === LEGACY_ALPHA_INSTANCE_NAME ? "1.5a" : "custom";
 	return probeConnection({ instanceName: requested, mode, version: "unknown" }, signal);
+}
+
+async function waitForEverythingIpc(
+	instance: unknown,
+	options: ReadinessOptions,
+	signal?: AbortSignal,
+): Promise<EverythingConnection> {
+	const deadline = Date.now() + options.startupTimeoutMs;
+	let lastErr: unknown;
+
+	while (Date.now() <= deadline) {
+		try {
+			const connection = await resolveConnection(instance, signal);
+			cachedAutoConnection = connection;
+			return connection;
+		} catch (err: unknown) {
+			lastErr = err;
+			const errMsg = getErrorMessage(err);
+			if (!isIpcNotFound(errMsg)) throw err;
+			await sleep(options.probeIntervalMs, signal);
+		}
+	}
+
+	throw new Error(
+		`Everything IPC did not become ready within ${options.startupTimeoutMs}ms. Last error: ${getErrorMessage(lastErr)}`,
+	);
+}
+
+async function waitForEverythingIndexReady(
+	connection: EverythingConnection,
+	options: ReadinessOptions,
+	signal?: AbortSignal,
+): Promise<string | undefined> {
+	if (options.waitForIndex === "none") return undefined;
+
+	const deadline = Date.now() + options.indexReadyTimeoutMs;
+	let lastErr: unknown;
+	while (Date.now() <= deadline) {
+		try {
+			await runEsJson(["-json", "-n", "1", ...instanceArgs(connection), "*"], signal);
+			return undefined;
+		} catch (err: unknown) {
+			lastErr = err;
+			await sleep(options.probeIntervalMs, signal);
+		}
+	}
+
+	const warning = `Everything query engine was not ready within ${options.indexReadyTimeoutMs}ms. Last error: ${getErrorMessage(lastErr)}`;
+	if (options.waitForIndex === "strict") throw new Error(warning);
+	return warning;
+}
+
+async function ensureEverythingReady(
+	instance: unknown,
+	options: ReadinessOptions,
+	signal?: AbortSignal,
+): Promise<ReadinessResult> {
+	const warnings: string[] = [];
+	try {
+		const connection = await resolveConnection(instance, signal);
+		const indexWarning = await waitForEverythingIndexReady(connection, options, signal);
+		if (indexWarning) warnings.push(indexWarning);
+		return { connection, warnings };
+	} catch (err: unknown) {
+		const errMsg = getErrorMessage(err);
+		if (!isIpcNotFound(errMsg) || !options.autoStart) throw err;
+	}
+
+	const startedPath = await startEverythingSilently(options);
+	warnings.push(`Started Everything silently: ${startedPath}`);
+	const connection = await waitForEverythingIpc(instance, options, signal);
+	const indexWarning = await waitForEverythingIndexReady(connection, options, signal);
+	if (indexWarning) warnings.push(indexWarning);
+	return { connection, warnings };
 }
 
 const SLOW_SEARCH_RE =
@@ -285,6 +506,52 @@ Examples:
 						'Everything instance override. Leave unset or use "auto" to auto-detect. Use "default" to force no -instance. Use "1.5a" for legacy Everything 1.5 alpha.',
 				}),
 			),
+			auto_start: Type.Optional(
+				Type.Boolean({
+					description:
+						"Automatically start Everything.exe silently when Everything IPC is unavailable (default: true).",
+					default: true,
+				}),
+			),
+			everything_path: Type.Optional(
+				Type.String({
+					description:
+						"Optional full path to Everything.exe for auto-start when it is not discoverable from PATH or common install locations.",
+				}),
+			),
+			startup_timeout_ms: Type.Optional(
+				Type.Number({
+					description: "Maximum time to wait for Everything IPC after auto-start (default: 15000).",
+					default: DEFAULT_STARTUP_TIMEOUT_MS,
+					minimum: 1000,
+					maximum: 120000,
+				}),
+			),
+			index_ready_timeout_ms: Type.Optional(
+				Type.Number({
+					description:
+						"Maximum time to wait for Everything query readiness after IPC is available (default: 30000).",
+					default: DEFAULT_INDEX_READY_TIMEOUT_MS,
+					minimum: 0,
+					maximum: 180000,
+				}),
+			),
+			probe_interval_ms: Type.Optional(
+				Type.Number({
+					description:
+						"Polling interval while waiting for Everything startup/readiness (default: 500).",
+					default: DEFAULT_PROBE_INTERVAL_MS,
+					minimum: 100,
+					maximum: 5000,
+				}),
+			),
+			wait_for_index: Type.Optional(
+				Type.String({
+					description:
+						'Index readiness mode: "none", "query-ready" (default), or "strict". query-ready waits for a lightweight JSON query; strict fails on timeout.',
+					default: "query-ready",
+				}),
+			),
 			match_case: Type.Optional(
 				Type.Boolean({
 					description: "Case-sensitive search (default: false)",
@@ -312,9 +579,16 @@ Examples:
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
 			let connection: EverythingConnection | undefined;
+			let warnings: string[] = [];
 
 			try {
-				connection = await resolveConnection(params.instance, signal);
+				const ready = await ensureEverythingReady(
+					params.instance,
+					readinessOptions(params),
+					signal,
+				);
+				connection = ready.connection;
+				warnings = ready.warnings;
 				const args: string[] = [
 					"-json",
 					"-name",
@@ -351,6 +625,7 @@ Examples:
 
 				const text = formatResults(results, results.length);
 				const hasMore = results.length >= (params.max_results ?? 100);
+				const warningText = warnings.length ? `\n\nℹ️ ${warnings.join("\nℹ️ ")}` : "";
 
 				return {
 					content: [
@@ -359,8 +634,8 @@ Examples:
 							text: hasMore
 								? `${text}\n\n⚠️ Results truncated at ${
 										params.max_results ?? 100
-									}. Refine query or increase max_results for more.`
-								: text,
+									}. Refine query or increase max_results for more.${warningText}`
+								: `${text}${warningText}`,
 						},
 					],
 					details: {
@@ -373,6 +648,7 @@ Examples:
 							date_modified: r.date_modified,
 						})),
 						everything: connectionDetails(connection),
+						warnings,
 					},
 				};
 			} catch (err: unknown) {
@@ -403,6 +679,74 @@ Examples:
 							files: [],
 							everything,
 							error: "everything_not_running",
+						},
+					};
+				}
+				if (errMsg.includes("Everything.exe not found")) {
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: `❌ ${errMsg}`,
+							},
+						],
+						details: {
+							count: 0,
+							truncated: false,
+							files: [],
+							everything,
+							error: "everything_exe_not_found",
+						},
+					};
+				}
+				if (errMsg.includes("Everything IPC did not become ready")) {
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: `❌ ${errMsg}`,
+							},
+						],
+						details: {
+							count: 0,
+							truncated: false,
+							files: [],
+							everything,
+							error: "everything_ipc_timeout",
+						},
+					};
+				}
+				if (errMsg.includes("Everything query engine was not ready")) {
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: `❌ ${errMsg}`,
+							},
+						],
+						details: {
+							count: 0,
+							truncated: false,
+							files: [],
+							everything,
+							error: "everything_index_timeout",
+						},
+					};
+				}
+				if (isPermissionMismatch(errMsg)) {
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: `❌ Everything access failed: ${errMsg}\n\nTry running pi/terminal and Everything at the same privilege level (both normal user or both elevated).`,
+							},
+						],
+						details: {
+							count: 0,
+							truncated: false,
+							files: [],
+							everything,
+							error: "permission_mismatch",
 						},
 					};
 				}
