@@ -28,8 +28,9 @@ jobs:
       - name: Install Everything and CLI
         shell: pwsh
         run: |
-          scoop install everything-beta everything-cli
-          scoop prefix everything-beta
+          scoop bucket add extras
+          scoop install everything everything-cli
+          scoop prefix everything
           scoop prefix everything-cli
       - name: Run Windows E2E
         shell: pwsh
